@@ -17,6 +17,9 @@ No Discord, mesmo em canais que permitem conteúdo sensível ou adulto, muita ge
 ### Interface principal
 ![Interface do Discord Media Censor](assets/app-interface.png)
 
+### Bandeja, Atalho Global e Fila
+![Configurações de Bandeja, Atalho Global e Fila](assets/tray-hotkey-settings.png)
+
 ### Exemplos de capas geradas
 ![Exemplos de capas nos modos +18 Vídeo, +16, +14 e Spoiler](assets/cover-modes.png)
 
@@ -47,7 +50,10 @@ No Discord, mesmo em canais que permitem conteúdo sensível ou adulto, muita ge
   - Lista rolável com miniatura `44×44`, nome do arquivo, resolução (e duração para vídeos), indicador `▶` nos vídeos e botão `×` para remover cada item.
 - **Entrada e envio rápidos no Windows**
   - Arrastar e soltar nativo via Win32 Unicode (`WM_DROPFILES`), seleção por diálogo ou `Ctrl+V` (imagens e arquivos do clipboard; colagem normal de texto continua funcionando nos campos de entrada).
-  - Botão **Copiar p/ Discord (Ctrl+V)** usando `CF_HDROP` para colar o `.mp4` gerado direto no chat.
+  - Botão **Copiar p/ Discord (Ctrl+V)** usando `CF_HDROP` para colar o `.mp4` gerado direto no chat. Quando há mídias na fila, pergunta se deseja limpar a lista após copiar, com opção para limpar automaticamente sem exibir o popup novamente (também configurável no modal de Bandeja/Atalho).
+- **Bandeja do sistema (System Tray) e atalho global customizável**
+  - Minimizar a janela (quando ativado) ou clicar em **▾ Tray** envia o app para a bandeja do sistema do Windows: clique esquerdo/duplo restaura a interface, clique direito abre o menu (**Abrir Discord Media Censor**, **Abrir e colar mídia**, **Sair**) e o ícone é restaurado automaticamente se o Explorer reiniciar.
+  - Atalho global do Windows (`Ctrl+Shift+V` por padrão, customizável em **⚙ Ctrl+Shift+V** → **Gravar atalho** / **Padrão**) que restaura/foca a janela e cola a mídia da área de transferência. Se já houver itens na fila, pergunta entre **Limpar e colar**, **Manter e adicionar** ou **Cancelar**.
 - **Histórico de frases por modo com autocomplete**
   - Salva automaticamente até `30` frases por faixa (`+18`, `+16`, `+14`, `Sensível`, `Spoiler`) em `config.json`.
   - Popup de sugestões ao digitar, botão **Frases ▾** (`Ctrl+Espaço`), salvar manualmente, apagar frase individual (`×`) e limpar apenas o modo atual.
@@ -73,15 +79,17 @@ No Discord, mesmo em canais que permitem conteúdo sensível ou adulto, muita ge
 
 1. Dê duplo clique em **`iniciar.bat`** (na primeira vez ele cria a `.venv` e instala `pillow` e `imageio-ffmpeg`; nas próximas abre imediatamente).
    - Você também pode arrastar imagens/vídeos diretamente sobre o `iniciar.bat`.
-2. Adicione mídias arrastando para a janela, clicando na área de drop ou pressionando `Ctrl+V`.
+2. Adicione mídias arrastando para a janela, clicando na área de drop, pressionando `Ctrl+V` ou usando o atalho global `Ctrl+Shift+V` (customizável em **⚙ Ctrl+Shift+V**) para abrir/restaurar do tray e já colar direto da área de transferência.
 3. Escolha o **modo da capa**, ajuste o título, o comentário opcional (e fonte `Auto`/manual), durações, fundo borrado e a barra inferior.
 4. Clique em **Gerar Vídeo(s) MP4** (`Ctrl+Enter`).
-5. Clique em **Copiar p/ Discord (Ctrl+V)** e cole direto no chat, ou use **Abrir Pasta**.
+5. Clique em **Copiar p/ Discord (Ctrl+V)** e cole direto no chat, ou use **Abrir Pasta**. Se houver itens na fila, você pode optar por limpá-la na hora (ou marcar para limpar automaticamente nas próximas vezes).
+6. Para deixar rodando em segundo plano, minimize a janela ou clique em **▾ Tray**.
 
 ### Atalhos de teclado
 
 | Atalho | Ação |
 | --- | --- |
+| `Ctrl+Shift+V` (global, customizável) | Abrir/restaurar a interface (mesmo no tray) e colar mídia do clipboard |
 | `Ctrl+Enter` | Gerar vídeo(s) MP4 da fila |
 | `Ctrl+V` | Colar imagem ou lista de arquivos da área de transferência |
 | `Ctrl+Espaço` | Abrir frases salvas do modo atual |
@@ -96,11 +104,14 @@ No Discord, mesmo em canais que permitem conteúdo sensível ou adulto, muita ge
 ```text
 .
 ├── assets/
-│   ├── app-interface.png   # Screenshot da interface principal
-│   ├── cover-modes.png     # Exemplos de capas geradas
-│   ├── icon.ico            # Ícone do app para Windows (multi-resolução)
-│   └── icon.png            # Ícone do app em PNG (256×256)
+│   ├── app-interface.png        # Screenshot da interface principal
+│   ├── cover-modes.png          # Exemplos de capas geradas
+│   ├── icon.ico                 # Ícone do app para Windows (multi-resolução)
+│   ├── icon.png                 # Ícone do app em PNG (256×256)
+│   └── tray-hotkey-settings.png # Screenshot do modal de Bandeja, Atalho Global e Fila
+├── .gitignore              # Regras de arquivos ignorados (Python + arquivos locais)
 ├── iniciar.bat             # Bootstrapper automático (.venv + pip + launcher sem console)
+├── LICENSE                 # Licença MIT
 ├── main.py                 # Interface Tkinter, renderização Pillow, FFmpeg e helpers Win32
 ├── requirements.txt        # pillow>=10.0.0 e imageio-ffmpeg>=0.5.0
 └── README.md               # Documentação
@@ -116,4 +127,10 @@ Arquivos/pastas gerados localmente em tempo de execução (não devem ser enviad
 - **Áudio (para vídeos de entrada com áudio):** AAC `128 kbps`, estéreo `48 kHz` com silêncio inserido durante o frame de capa
 - **Dimensões:** sempre pares, respeitando orientação EXIF/rotação; lado maior limitado a `1920 px` (ou ajustado para incluir a barra inferior sem ultrapassar `1920 px`)
 - **Duração padrão para imagens:** `0,5 s` de capa + `3,0 s` de imagem (`30 fps`)
-- **Compatibilidade Tk 9.0 / Python 3.14:** drag-and-drop nativo via subclassing `WM_DROPFILES` em `ctypes` desacoplado com `queue.Queue` (sem depender de `tkinterdnd2` ou `windnd`)
+- **Compatibilidade Tk 9.0 / Python 3.14:** drag-and-drop nativo via subclassing `WM_DROPFILES` em `ctypes`, além de System Tray (`Shell_NotifyIconW`) e atalho global (`RegisterHotKey`) em thread Win32 dedicada desacoplada com `queue.Queue` (sem depender de `tkinterdnd2`, `windnd` ou pacotes extras).
+
+---
+
+## Licença
+
+Este projeto está licenciado sob a **Licença MIT** - veja o arquivo [LICENSE](LICENSE) para detalhes.

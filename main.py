@@ -256,6 +256,10 @@ MAX_COMMENT_HISTORY_PER_MODE = 30
 DEFAULT_AUTO_CLEANUP = True
 DEFAULT_CLEANUP_MAX_DAYS = 1
 DEFAULT_CLEANUP_MAX_FILES = 5
+DEFAULT_MINIMIZE_TO_TRAY = True
+DEFAULT_GLOBAL_HOTKEY_ENABLED = True
+DEFAULT_GLOBAL_HOTKEY = "Ctrl+Shift+V"
+DEFAULT_AUTO_CLEAR_ON_COPY = False
 APP_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 GENERATED_SUFFIXES = tuple(m.file_suffix for m in COVER_MODES.values()) + ("_censored",)
 LOCAL_FFMPEG_PATH = (
@@ -524,6 +528,10 @@ def default_config() -> dict:
         "generated_files": [],
         "same_folder": True,
         "output_dir": str((Path.cwd() / "output").resolve()),
+        "minimize_to_tray": DEFAULT_MINIMIZE_TO_TRAY,
+        "global_hotkey_enabled": DEFAULT_GLOBAL_HOTKEY_ENABLED,
+        "global_hotkey": DEFAULT_GLOBAL_HOTKEY,
+        "auto_clear_on_copy": DEFAULT_AUTO_CLEAR_ON_COPY,
     }
 
 
@@ -571,6 +579,15 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         cfg["same_folder"] = raw["same_folder"]
     if isinstance(raw.get("output_dir"), str) and raw["output_dir"].strip():
         cfg["output_dir"] = raw["output_dir"].strip()
+    if isinstance(raw.get("minimize_to_tray"), bool):
+        cfg["minimize_to_tray"] = raw["minimize_to_tray"]
+    if isinstance(raw.get("global_hotkey_enabled"), bool):
+        cfg["global_hotkey_enabled"] = raw["global_hotkey_enabled"]
+    if isinstance(raw.get("global_hotkey"), str):
+        parsed_hk = parse_hotkey_string(raw["global_hotkey"])
+        cfg["global_hotkey"] = parsed_hk[2] if parsed_hk is not None else DEFAULT_GLOBAL_HOTKEY
+    if isinstance(raw.get("auto_clear_on_copy"), bool):
+        cfg["auto_clear_on_copy"] = raw["auto_clear_on_copy"]
 
     return cfg
 
@@ -1856,23 +1873,209 @@ def create_censored_video(
 
 
 # =============================================================================
-# 3. Auxiliares Nativos do Windows (64-bit safe, Unicode Drag&Drop + Clipboard)
+# 3. Auxiliares Nativos do Windows (64-bit safe, Drag&Drop, Clipboard, Tray & Hotkey)
 # =============================================================================
 
 IS_WINDOWS = sys.platform == "win32"
+
+# Constantes e helpers puros de atalho global (Win32 VK)
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
+_MOD_NOREPEAT = 0x4000
+
+_HOTKEY_MOD_ALIASES: dict[str, tuple[int, str]] = {
+    "ctrl": (_MOD_CONTROL, "Ctrl"),
+    "control": (_MOD_CONTROL, "Ctrl"),
+    "alt": (_MOD_ALT, "Alt"),
+    "shift": (_MOD_SHIFT, "Shift"),
+    "win": (_MOD_WIN, "Win"),
+    "super": (_MOD_WIN, "Win"),
+    "meta": (_MOD_WIN, "Win"),
+}
+_HOTKEY_MOD_ORDER: tuple[tuple[int, str], ...] = (
+    (_MOD_CONTROL, "Ctrl"),
+    (_MOD_ALT, "Alt"),
+    (_MOD_SHIFT, "Shift"),
+    (_MOD_WIN, "Win"),
+)
+
+_HOTKEY_NAME_TO_VK: dict[str, int] = {}
+_VK_TO_HOTKEY_NAME: dict[int, str] = {}
+
+for _code in range(0x41, 0x5B):  # A-Z
+    _ch = chr(_code)
+    _HOTKEY_NAME_TO_VK[_ch.lower()] = _code
+    _VK_TO_HOTKEY_NAME[_code] = _ch
+
+for _code in range(0x30, 0x3A):  # 0-9
+    _ch = chr(_code)
+    _HOTKEY_NAME_TO_VK[_ch] = _code
+    _VK_TO_HOTKEY_NAME[_code] = _ch
+
+for _idx in range(1, 13):  # F1-F12
+    _vk = 0x6F + _idx
+    _name = f"F{_idx}"
+    _HOTKEY_NAME_TO_VK[_name.lower()] = _vk
+    _VK_TO_HOTKEY_NAME[_vk] = _name
+
+_SPECIAL_HOTKEYS: list[tuple[str, int, tuple[str, ...]]] = [
+    ("Insert", 0x2D, ("insert", "ins")),
+    ("Delete", 0x2E, ("delete", "del")),
+    ("Home", 0x24, ("home",)),
+    ("End", 0x23, ("end",)),
+    ("PageUp", 0x21, ("pageup", "pgup", "prior")),
+    ("PageDown", 0x22, ("pagedown", "pgdn", "next")),
+    ("Space", 0x20, ("space", "spacebar")),
+    ("Tab", 0x09, ("tab",)),
+    ("Enter", 0x0D, ("enter", "return")),
+    ("Backspace", 0x08, ("backspace", "bksp")),
+    ("Pause", 0x13, ("pause", "break")),
+    ("PrintScreen", 0x2C, ("printscreen", "print", "prtsc")),
+    ("Up", 0x26, ("up",)),
+    ("Down", 0x28, ("down",)),
+    ("Left", 0x25, ("left",)),
+    ("Right", 0x27, ("right",)),
+]
+for _canon, _vk, _aliases in _SPECIAL_HOTKEYS:
+    _VK_TO_HOTKEY_NAME[_vk] = _canon
+    for _alias in _aliases:
+        _HOTKEY_NAME_TO_VK[_alias] = _vk
+
+_PURE_MODIFIER_KEYSYMS = {
+    "control_l",
+    "control_r",
+    "shift_l",
+    "shift_r",
+    "alt_l",
+    "alt_r",
+    "meta_l",
+    "meta_r",
+    "super_l",
+    "super_r",
+    "win_l",
+    "win_r",
+}
+
+
+def parse_hotkey_string(hotkey: str) -> tuple[int, int, str] | None:
+    """Converte string de atalho (ex.: 'Ctrl+Shift+V') em (mods, vk, canonical) ou None."""
+    if not isinstance(hotkey, str):
+        return None
+    parts = [p.strip() for p in hotkey.split("+") if p.strip()]
+    if not parts:
+        return None
+
+    mods = 0
+    key_vk: int | None = None
+    for part in parts:
+        low = part.lower()
+        mod_entry = _HOTKEY_MOD_ALIASES.get(low)
+        if mod_entry is not None:
+            mods |= mod_entry[0]
+            continue
+        vk = _HOTKEY_NAME_TO_VK.get(low)
+        if vk is None or key_vk is not None:
+            return None
+        key_vk = vk
+
+    if key_vk is None:
+        return None
+    is_fn_key = 0x70 <= key_vk <= 0x7B
+    if mods == 0 and not is_fn_key:
+        return None
+
+    canon_parts = [label for bit, label in _HOTKEY_MOD_ORDER if mods & bit]
+    canon_parts.append(_VK_TO_HOTKEY_NAME[key_vk])
+    return mods, key_vk, "+".join(canon_parts)
+
+
+def capture_hotkey_from_tk_event(event) -> str | None:
+    """Extrai um atalho global canônico de um evento <KeyPress> do Tkinter."""
+    keysym = str(getattr(event, "keysym", "") or "")
+    if not keysym or keysym.lower() in _PURE_MODIFIER_KEYSYMS:
+        return None
+
+    state = int(getattr(event, "state", 0) or 0)
+    mods = 0
+    if IS_WINDOWS:
+        try:
+            if _user32.GetKeyState(0x11) < 0:
+                mods |= _MOD_CONTROL
+            if _user32.GetKeyState(0x12) < 0:
+                mods |= _MOD_ALT
+            if _user32.GetKeyState(0x10) < 0:
+                mods |= _MOD_SHIFT
+            if _user32.GetKeyState(0x5B) < 0 or _user32.GetKeyState(0x5C) < 0:
+                mods |= _MOD_WIN
+        except Exception:
+            mods = 0
+
+    if mods == 0:
+        if state & 0x0004:
+            mods |= _MOD_CONTROL
+        if state & 0x0001:
+            mods |= _MOD_SHIFT
+        if state & 0x20000 or state & 0x0008:
+            mods |= _MOD_ALT
+
+    keycode = int(getattr(event, "keycode", 0) or 0)
+    key_name = _VK_TO_HOTKEY_NAME.get(keycode) if IS_WINDOWS else None
+    if key_name is None:
+        low = keysym.lower()
+        vk = _HOTKEY_NAME_TO_VK.get(low)
+        if vk is not None:
+            key_name = _VK_TO_HOTKEY_NAME[vk]
+    if not key_name:
+        return None
+
+    parts = [label for bit, label in _HOTKEY_MOD_ORDER if mods & bit]
+    parts.append(key_name)
+    parsed = parse_hotkey_string("+".join(parts))
+    return parsed[2] if parsed is not None else None
+
 
 if IS_WINDOWS:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+    _WM_DESTROY = 0x0002
+    _WM_CLOSE = 0x0010
     _WM_DROPFILES = 0x0233
     _WM_COPYGLOBALDATA = 0x0049
+    _WM_HOTKEY = 0x0312
+    _WM_LBUTTONUP = 0x0202
+    _WM_LBUTTONDBLCLK = 0x0203
+    _WM_RBUTTONUP = 0x0205
+    _WM_APP = 0x8000
+    _WM_TRAYICON = _WM_APP + 1
+    _WM_APP_APPLY = _WM_APP + 2
     _GWLP_WNDPROC = -4
     _MSGFLT_ALLOW = 1
     _CF_HDROP = 15
     _GMEM_MOVEABLE = 0x0002
     _GMEM_ZEROINIT = 0x0040
+
+    _NIM_ADD = 0x00000000
+    _NIM_MODIFY = 0x00000001
+    _NIM_DELETE = 0x00000002
+    _NIF_MESSAGE = 0x00000001
+    _NIF_ICON = 0x00000002
+    _NIF_TIP = 0x00000004
+    _IMAGE_ICON = 1
+    _LR_LOADFROMFILE = 0x00000010
+    _LR_DEFAULTSIZE = 0x00000040
+    _IDI_APPLICATION = 32512
+    _MF_STRING = 0x00000000
+    _MF_SEPARATOR = 0x00000800
+    _TPM_LEFTALIGN = 0x0000
+    _TPM_RIGHTBUTTON = 0x0002
+    _TPM_BOTTOMALIGN = 0x0020
+    _TPM_RETURNCMD = 0x0100
+    _SW_RESTORE = 9
+    _ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 
     _WNDPROC = ctypes.WINFUNCTYPE(
         ctypes.c_ssize_t,
@@ -1881,6 +2084,41 @@ if IS_WINDOWS:
         ctypes.c_size_t,
         ctypes.c_ssize_t,
     )
+
+    class _WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", _WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HCURSOR),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+            ("guidItem", ctypes.c_byte * 16),
+            ("hBalloonIcon", wintypes.HICON),
+        ]
 
     _IS_64BIT = ctypes.sizeof(ctypes.c_void_p) == 8
     if _IS_64BIT:
@@ -1905,6 +2143,14 @@ if IS_WINDOWS:
     ]
     _user32.CallWindowProcW.restype = ctypes.c_ssize_t
 
+    _user32.DefWindowProcW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+
     _user32.GetParent.argtypes = [wintypes.HWND]
     _user32.GetParent.restype = wintypes.HWND
 
@@ -1915,6 +2161,132 @@ if IS_WINDOWS:
         ctypes.c_void_p,
     ]
     _user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+
+    _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    _user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    _user32.RegisterClassExW.restype = wintypes.ATOM
+
+    _user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    _user32.UnregisterClassW.restype = wintypes.BOOL
+
+    _user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+
+    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+
+    _user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    _user32.GetMessageW.restype = ctypes.c_int
+
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.TranslateMessage.restype = wintypes.BOOL
+
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    _user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
+    _user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    _user32.PostMessageW.restype = wintypes.BOOL
+
+    _user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    _user32.PostQuitMessage.restype = None
+
+    _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    _user32.RegisterWindowMessageW.restype = wintypes.UINT
+
+    _user32.RegisterHotKey.argtypes = [
+        wintypes.HWND,
+        ctypes.c_int,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    _user32.RegisterHotKey.restype = wintypes.BOOL
+
+    _user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.UnregisterHotKey.restype = wintypes.BOOL
+
+    _user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HANDLE
+
+    _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadIconW.restype = wintypes.HICON
+
+    _user32.DestroyIcon.argtypes = [wintypes.HICON]
+    _user32.DestroyIcon.restype = wintypes.BOOL
+
+    _user32.CreatePopupMenu.argtypes = []
+    _user32.CreatePopupMenu.restype = wintypes.HMENU
+
+    _user32.AppendMenuW.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_size_t,
+        wintypes.LPCWSTR,
+    ]
+    _user32.AppendMenuW.restype = wintypes.BOOL
+
+    _user32.SetMenuDefaultItem.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    _user32.SetMenuDefaultItem.restype = wintypes.BOOL
+
+    _user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    _user32.TrackPopupMenu.restype = wintypes.BOOL
+
+    _user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _user32.DestroyMenu.restype = wintypes.BOOL
+
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+
+    _user32.GetKeyState.argtypes = [ctypes.c_int]
+    _user32.GetKeyState.restype = ctypes.c_short
+
+    _shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
     _shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
     _shell32.DragAcceptFiles.restype = None
@@ -1953,6 +2325,426 @@ if IS_WINDOWS:
 
     _user32.CloseClipboard.argtypes = []
     _user32.CloseClipboard.restype = wintypes.BOOL
+
+
+def bring_tk_window_to_front(root: tk.Tk) -> None:
+    """Restaura a janela Tkinter (mesmo se minimizada ou no tray) e traz para frente."""
+    try:
+        root.deiconify()
+        root.state("normal")
+        root.lift()
+    except tk.TclError:
+        return
+
+    if IS_WINDOWS:
+        try:
+            root.update_idletasks()
+            hwnd = 0
+            try:
+                frame_str = root.wm_frame()
+                if frame_str:
+                    hwnd = int(frame_str, 16)
+            except (ValueError, tk.TclError):
+                hwnd = 0
+            if not hwnd:
+                child_hwnd = root.winfo_id()
+                parent_hwnd = _user32.GetParent(child_hwnd)
+                hwnd = int(parent_hwnd) if parent_hwnd else int(child_hwnd)
+            if hwnd:
+                _user32.ShowWindow(hwnd, _SW_RESTORE)
+                _user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    try:
+        root.attributes("-topmost", True)
+        root.focus_force()
+        root.after(180, lambda: _safe_clear_topmost(root))
+    except tk.TclError:
+        pass
+
+
+def _safe_clear_topmost(root: tk.Tk) -> None:
+    try:
+        root.attributes("-topmost", False)
+    except tk.TclError:
+        pass
+
+
+class Win32TrayHotkeyService:
+    """Ícone de bandeja (System Tray) e atalho global Win32 em thread própria."""
+
+    _HOTKEY_ID = 1
+    _TRAY_ICON_ID = 1
+    _CMD_SHOW = 1001
+    _CMD_PASTE = 1002
+    _CMD_QUIT = 1003
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        on_event: Callable[[str], None],
+        icon_path: Path = APP_ICON_ICO,
+    ) -> None:
+        self.root = root
+        self.on_event = on_event
+        self.icon_path = Path(icon_path)
+        self._event_queue: queue.Queue[str] = queue.Queue()
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._hwnd: int = 0
+        self._class_name = f"DiscordMediaCensorTray_{id(self)}"
+        self._hinstance = None
+        self._wndproc_ref = None
+        self._hicon = None
+        self._owns_hicon = False
+        self._taskbar_created_msg = 0
+        self._tray_added = False
+        self._hotkey_active = False
+        self._poll_after_id: str | None = None
+
+        self._desired_tray = False
+        self._desired_hk_enabled = False
+        self._desired_hk_str = DEFAULT_GLOBAL_HOTKEY
+        self._desired_hk_paused = False
+        self._hotkey_registered = False
+        self._hotkey_error = ""
+
+        self._ready_event = threading.Event()
+        self._apply_event = threading.Event()
+
+    def start(
+        self,
+        tray_enabled: bool,
+        hotkey_enabled: bool,
+        hotkey_str: str,
+    ) -> tuple[bool, str]:
+        if not IS_WINDOWS:
+            return False, "Disponível apenas no Windows."
+        if self._running:
+            return self.configure(tray_enabled, hotkey_enabled, hotkey_str)
+
+        with self._lock:
+            self._desired_tray = bool(tray_enabled)
+            self._desired_hk_enabled = bool(hotkey_enabled)
+            self._desired_hk_str = hotkey_str or DEFAULT_GLOBAL_HOTKEY
+            self._desired_hk_paused = False
+            self._hotkey_registered = False
+            self._hotkey_error = ""
+
+        self._ready_event.clear()
+        self._running = True
+        self._thread = threading.Thread(target=self._thread_main, daemon=True)
+        self._thread.start()
+        self._ready_event.wait(timeout=2.0)
+        self._poll_events()
+        with self._lock:
+            return self._hotkey_registered, self._hotkey_error
+
+    def configure(
+        self,
+        tray_enabled: bool,
+        hotkey_enabled: bool,
+        hotkey_str: str,
+        hotkey_paused: bool = False,
+    ) -> tuple[bool, str]:
+        if not IS_WINDOWS:
+            return False, "Disponível apenas no Windows."
+        with self._lock:
+            self._desired_tray = bool(tray_enabled)
+            self._desired_hk_enabled = bool(hotkey_enabled)
+            self._desired_hk_str = hotkey_str or DEFAULT_GLOBAL_HOTKEY
+            self._desired_hk_paused = bool(hotkey_paused)
+            hwnd = self._hwnd
+
+        if not self._running or not hwnd:
+            with self._lock:
+                return self._hotkey_registered, self._hotkey_error
+
+        self._apply_event.clear()
+        _user32.PostMessageW(hwnd, _WM_APP_APPLY, 0, 0)
+        self._apply_event.wait(timeout=1.0)
+        with self._lock:
+            return self._hotkey_registered, self._hotkey_error
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        if self._poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except tk.TclError:
+                pass
+            self._poll_after_id = None
+
+        hwnd = self._hwnd
+        if hwnd and IS_WINDOWS:
+            try:
+                _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+        if IS_WINDOWS and self._hinstance:
+            try:
+                _user32.UnregisterClassW(self._class_name, self._hinstance)
+            except Exception:
+                pass
+        self._hwnd = 0
+        self._wndproc_ref = None
+
+    def _poll_events(self) -> None:
+        if not self._running:
+            return
+        try:
+            while True:
+                action = self._event_queue.get_nowait()
+                self.on_event(action)
+        except queue.Empty:
+            pass
+        if self._running:
+            try:
+                self._poll_after_id = self.root.after(60, self._poll_events)
+            except tk.TclError:
+                self._poll_after_id = None
+
+    def _load_tray_icon(self):
+        if self.icon_path.is_file():
+            hicon = _user32.LoadImageW(
+                None,
+                str(self.icon_path),
+                _IMAGE_ICON,
+                0,
+                0,
+                _LR_LOADFROMFILE | _LR_DEFAULTSIZE,
+            )
+            if hicon:
+                return hicon, True
+        return _user32.LoadIconW(None, ctypes.c_void_p(_IDI_APPLICATION)), False
+
+    def _build_nid(self, hwnd: int, tooltip: str) -> _NOTIFYICONDATAW:
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = self._TRAY_ICON_ID
+        nid.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+        nid.uCallbackMessage = _WM_TRAYICON
+        nid.hIcon = self._hicon
+        nid.szTip = tooltip[:127]
+        return nid
+
+    def _make_tooltip(self, hk_enabled: bool, hk_str: str, hk_ok: bool) -> str:
+        if hk_enabled and hk_ok and hk_str:
+            return f"Discord Media Censor ({hk_str})"
+        return "Discord Media Censor"
+
+    def _update_tray_on_thread(self, hwnd: int, tray_enabled: bool, tooltip: str) -> None:
+        if tray_enabled:
+            nid = self._build_nid(hwnd, tooltip)
+            if not self._tray_added:
+                if _shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)):
+                    self._tray_added = True
+            else:
+                if not _shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid)):
+                    self._tray_added = bool(_shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)))
+        elif self._tray_added:
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = self._TRAY_ICON_ID
+            _shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+            self._tray_added = False
+
+    def _apply_state_on_thread(self, hwnd: int) -> None:
+        with self._lock:
+            tray_enabled = self._desired_tray
+            hk_enabled = self._desired_hk_enabled
+            hk_str = self._desired_hk_str
+            hk_paused = self._desired_hk_paused
+
+        if self._hotkey_active:
+            _user32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+            self._hotkey_active = False
+
+        registered = False
+        error_msg = ""
+        if hk_enabled and not hk_paused:
+            parsed = parse_hotkey_string(hk_str)
+            if parsed is None:
+                error_msg = "Atalho inválido."
+            else:
+                mods, vk, canon = parsed
+                ctypes.set_last_error(0)
+                if _user32.RegisterHotKey(hwnd, self._HOTKEY_ID, mods | _MOD_NOREPEAT, vk):
+                    self._hotkey_active = True
+                    registered = True
+                    hk_str = canon
+                else:
+                    err_code = ctypes.get_last_error()
+                    if err_code == _ERROR_HOTKEY_ALREADY_REGISTERED:
+                        error_msg = "Atalho já está em uso por outro aplicativo."
+                    else:
+                        error_msg = f"Falha ao registrar atalho (erro {err_code})."
+
+        tooltip = self._make_tooltip(hk_enabled, hk_str, registered)
+        self._update_tray_on_thread(hwnd, tray_enabled, tooltip)
+
+        with self._lock:
+            self._hotkey_registered = registered
+            self._hotkey_error = error_msg
+
+    def _show_context_menu(self, hwnd: int) -> None:
+        with self._lock:
+            hk_enabled = self._desired_hk_enabled
+            hk_str = self._desired_hk_str
+            hk_ok = self._hotkey_registered
+
+        paste_label = (
+            f"Abrir e colar mídia ({hk_str})"
+            if hk_enabled and hk_ok and hk_str
+            else "Abrir e colar mídia"
+        )
+        hmenu = _user32.CreatePopupMenu()
+        if not hmenu:
+            return
+        try:
+            _user32.AppendMenuW(hmenu, _MF_STRING, self._CMD_SHOW, "Abrir Discord Media Censor")
+            _user32.AppendMenuW(hmenu, _MF_STRING, self._CMD_PASTE, paste_label)
+            _user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
+            _user32.AppendMenuW(hmenu, _MF_STRING, self._CMD_QUIT, "Sair")
+            _user32.SetMenuDefaultItem(hmenu, self._CMD_SHOW, 0)
+
+            pt = wintypes.POINT()
+            _user32.GetCursorPos(ctypes.byref(pt))
+            _user32.SetForegroundWindow(hwnd)
+            cmd = _user32.TrackPopupMenu(
+                hmenu,
+                _TPM_LEFTALIGN | _TPM_BOTTOMALIGN | _TPM_RETURNCMD | _TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            )
+            _user32.PostMessageW(hwnd, 0, 0, 0)
+            if cmd == self._CMD_SHOW:
+                self._event_queue.put("show")
+            elif cmd == self._CMD_PASTE:
+                self._event_queue.put("hotkey_paste")
+            elif cmd == self._CMD_QUIT:
+                self._event_queue.put("quit")
+        finally:
+            _user32.DestroyMenu(hmenu)
+
+    def _thread_main(self) -> None:
+        self._hinstance = _kernel32.GetModuleHandleW(None)
+        self._taskbar_created_msg = _user32.RegisterWindowMessageW("TaskbarCreated")
+        self._hicon, self._owns_hicon = self._load_tray_icon()
+
+        def _wndproc(hwnd, msg, wparam, lparam):
+            try:
+                if msg == _WM_HOTKEY and wparam == self._HOTKEY_ID:
+                    self._event_queue.put("hotkey_paste")
+                    return 0
+                if msg == _WM_TRAYICON:
+                    if lparam in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
+                        self._event_queue.put("show")
+                        return 0
+                    if lparam == _WM_RBUTTONUP:
+                        self._show_context_menu(hwnd)
+                        return 0
+                if msg == _WM_APP_APPLY:
+                    self._apply_state_on_thread(hwnd)
+                    self._apply_event.set()
+                    return 0
+                if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+                    with self._lock:
+                        tray_enabled = self._desired_tray
+                        hk_enabled = self._desired_hk_enabled
+                        hk_str = self._desired_hk_str
+                        hk_ok = self._hotkey_registered
+                    if tray_enabled:
+                        self._tray_added = False
+                        self._update_tray_on_thread(
+                            hwnd,
+                            True,
+                            self._make_tooltip(hk_enabled, hk_str, hk_ok),
+                        )
+                    return 0
+                if msg == _WM_CLOSE:
+                    _user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == _WM_DESTROY:
+                    if self._hotkey_active:
+                        _user32.UnregisterHotKey(hwnd, self._HOTKEY_ID)
+                        self._hotkey_active = False
+                    if self._tray_added:
+                        nid = _NOTIFYICONDATAW()
+                        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                        nid.hWnd = hwnd
+                        nid.uID = self._TRAY_ICON_ID
+                        _shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+                        self._tray_added = False
+                    if self._owns_hicon and self._hicon:
+                        _user32.DestroyIcon(self._hicon)
+                        self._hicon = None
+                        self._owns_hicon = False
+                    _user32.PostQuitMessage(0)
+                    return 0
+            except Exception:
+                pass
+            return _user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc_ref = _WNDPROC(_wndproc)
+
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = self._hinstance
+        wc.hIcon = self._hicon
+        wc.hIconSm = self._hicon
+        wc.lpszClassName = self._class_name
+
+        if not _user32.RegisterClassExW(ctypes.byref(wc)):
+            with self._lock:
+                self._hotkey_error = "Falha ao inicializar serviço de bandeja."
+            self._ready_event.set()
+            return
+
+        # Janela top-level invisível (NÃO HWND_MESSAGE) para receber TaskbarCreated
+        hwnd = _user32.CreateWindowExW(
+            0,
+            self._class_name,
+            "DiscordMediaCensorTray",
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            self._hinstance,
+            None,
+        )
+        if not hwnd:
+            with self._lock:
+                self._hotkey_error = "Falha ao criar janela de bandeja."
+            self._ready_event.set()
+            return
+
+        self._hwnd = int(hwnd)
+        self._apply_state_on_thread(self._hwnd)
+        self._ready_event.set()
+
+        msg = wintypes.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
 
 
 class Win32DropTarget:
@@ -2222,6 +3014,7 @@ class CensorApp:
         initial_files: list[str] | None = None,
         config_path: Path | None = None,
         app_output_dir: Path | None = None,
+        enable_system_hooks: bool = True,
     ) -> None:
         self.root = root
         self.root.title("Discord Media Censor")
@@ -2250,6 +3043,16 @@ class CensorApp:
         self._clipboard_counter = 0
         self._mode_buttons: dict[str, tk.Button] = {}
 
+        # Estado de bandeja do sistema, atalho global e popups
+        self._enable_system_hooks = bool(enable_system_hooks)
+        self._hidden_to_tray = False
+        self._is_quitting = False
+        self._hotkey_registered = False
+        self._hotkey_error = ""
+        self._hotkey_paste_dialog_open = False
+        self._settings_dialog: tk.Toplevel | None = None
+        self.tray_service: Win32TrayHotkeyService | None = None
+
         # Histórico de frases por modo + estado do popup de autocomplete
         self.comment_history: dict[str, list[str]] = normalize_comment_history(cfg.get("comment_history"))
         self._history_popup: tk.Toplevel | None = None
@@ -2275,6 +3078,10 @@ class CensorApp:
         self.cleanup_max_files_var = tk.StringVar(value=cfg["cleanup_max_files"])
         self.same_folder_var = tk.BooleanVar(value=cfg["same_folder"])
         self.output_dir_var = tk.StringVar(value=cfg["output_dir"])
+        self.minimize_to_tray_var = tk.BooleanVar(value=cfg["minimize_to_tray"])
+        self.global_hotkey_enabled_var = tk.BooleanVar(value=cfg["global_hotkey_enabled"])
+        self.global_hotkey_var = tk.StringVar(value=cfg["global_hotkey"])
+        self.auto_clear_on_copy_var = tk.BooleanVar(value=cfg["auto_clear_on_copy"])
         self.status_var = tk.StringVar(
             value="Arraste imagens ou vídeos aqui, clique para selecionar ou pressione Ctrl+V."
         )
@@ -2285,7 +3092,18 @@ class CensorApp:
 
         # Instala hook nativo Win32 Unicode WM_DROPFILES
         self.drop_target = Win32DropTarget(self.root, self.add_paths)
-        self.drop_target.attach()
+        if self._enable_system_hooks:
+            self.drop_target.attach()
+
+        # Inicia serviço nativo de bandeja (tray) e atalho global
+        if IS_WINDOWS and self._enable_system_hooks:
+            self.tray_service = Win32TrayHotkeyService(self.root, self._on_tray_service_event)
+            self._hotkey_registered, self._hotkey_error = self.tray_service.start(
+                tray_enabled=self.minimize_to_tray_var.get(),
+                hotkey_enabled=self.global_hotkey_enabled_var.get(),
+                hotkey_str=self.global_hotkey_var.get(),
+            )
+        self._update_settings_button()
 
         if initial_files:
             self.add_paths(initial_files)
@@ -2330,14 +3148,48 @@ class CensorApp:
 
         header_frame = tk.Frame(left, bg=UI_BG)
         header_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header_top = tk.Frame(header_frame, bg=UI_BG)
+        header_top.pack(fill=tk.X)
         tk.Label(
-            header_frame,
+            header_top,
             text="Discord Media Censor",
             bg=UI_BG,
             fg=UI_TEXT,
             font=("Segoe UI", 15, "bold"),
             anchor="w",
-        ).pack(fill=tk.X)
+        ).pack(side=tk.LEFT)
+        self.tray_btn = tk.Button(
+            header_top,
+            text="▾ Tray",
+            command=self._hide_to_tray,
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=8,
+            pady=3,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        self.tray_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        self.settings_btn = tk.Button(
+            header_top,
+            text=f"⚙ {self.global_hotkey_var.get()}",
+            command=self.open_tray_hotkey_dialog,
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=8,
+            pady=3,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        self.settings_btn.pack(side=tk.RIGHT)
         tk.Label(
             header_frame,
             text="MP4 curto com capa +18, +16, +14, Sensível ou Spoiler e info do conteúdo.",
@@ -3040,6 +3892,10 @@ class CensorApp:
             "generated_files": self.generated_files,
             "same_folder": bool(self.same_folder_var.get()),
             "output_dir": self.output_dir_var.get(),
+            "minimize_to_tray": bool(self.minimize_to_tray_var.get()),
+            "global_hotkey_enabled": bool(self.global_hotkey_enabled_var.get()),
+            "global_hotkey": self.global_hotkey_var.get(),
+            "auto_clear_on_copy": bool(self.auto_clear_on_copy_var.get()),
         }
 
     def _schedule_save(self) -> None:
@@ -3079,6 +3935,10 @@ class CensorApp:
         self.cleanup_max_files_var.trace_add("write", lambda *_: self._schedule_save())
         self.same_folder_var.trace_add("write", lambda *_: self._schedule_save())
         self.output_dir_var.trace_add("write", lambda *_: self._schedule_save())
+        self.minimize_to_tray_var.trace_add("write", lambda *_: self._schedule_save())
+        self.global_hotkey_enabled_var.trace_add("write", lambda *_: (self._update_settings_button(), self._schedule_save()))
+        self.global_hotkey_var.trace_add("write", lambda *_: (self._update_settings_button(), self._schedule_save()))
+        self.auto_clear_on_copy_var.trace_add("write", lambda *_: self._schedule_save())
 
         self.comment_text.bind("<<Modified>>", self._on_comment_modified)
         self.comment_text.bind("<Down>", self._on_comment_down)
@@ -3090,6 +3950,7 @@ class CensorApp:
 
         self.root.bind("<Button-1>", self._on_root_click, add="+")
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind("<Unmap>", self._on_root_unmap, add="+")
         self.root.bind_all("<Control-Return>", self._on_ctrl_enter)
         self.root.bind_all("<Control-v>", self._on_paste_shortcut)
         self.root.bind_all("<Control-V>", self._on_paste_shortcut)
@@ -3586,10 +4447,670 @@ class CensorApp:
         return None
 
     # -------------------------------------------------------------------------
+    # Bandeja do Sistema (Tray), Atalho Global e Modais de Confirmação
+    # -------------------------------------------------------------------------
+
+    def _update_settings_button(self) -> None:
+        if not hasattr(self, "settings_btn"):
+            return
+        hk = self.global_hotkey_var.get().strip() or DEFAULT_GLOBAL_HOTKEY
+        enabled = self.global_hotkey_enabled_var.get()
+        if not enabled:
+            self.settings_btn.configure(text="⚙ Atalho off", fg=UI_MUTED)
+        elif self._hotkey_error:
+            self.settings_btn.configure(text=f"⚠ {hk}", fg="#f0b232")
+        else:
+            self.settings_btn.configure(text=f"⚙ {hk}", fg=UI_TEXT)
+
+    def _sync_tray_and_hotkey(self, force_tray: bool | None = None, hotkey_paused: bool = False) -> tuple[bool, str]:
+        tray_on = self.minimize_to_tray_var.get() if force_tray is None else bool(force_tray)
+        hk_on = self.global_hotkey_enabled_var.get()
+        hk_str = self.global_hotkey_var.get().strip() or DEFAULT_GLOBAL_HOTKEY
+        if self.tray_service is not None:
+            self._hotkey_registered, self._hotkey_error = self.tray_service.configure(
+                tray_enabled=tray_on,
+                hotkey_enabled=hk_on,
+                hotkey_str=hk_str,
+                hotkey_paused=hotkey_paused,
+            )
+        else:
+            self._hotkey_registered = False
+            self._hotkey_error = ""
+        self._update_settings_button()
+        return self._hotkey_registered, self._hotkey_error
+
+    def _on_root_unmap(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        if not IS_WINDOWS or not self.minimize_to_tray_var.get():
+            return
+        if self._is_quitting or self._hidden_to_tray:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.after(10, self._hide_to_tray)
+        except tk.TclError:
+            pass
+
+    def _hide_to_tray(self) -> None:
+        if not IS_WINDOWS or self._is_quitting:
+            return
+        self._sync_tray_and_hotkey(force_tray=True)
+        self._hide_history_popup()
+        self._hidden_to_tray = True
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _restore_from_tray(self) -> None:
+        self._hidden_to_tray = False
+        bring_tk_window_to_front(self.root)
+        if not self.minimize_to_tray_var.get():
+            self._sync_tray_and_hotkey(force_tray=False)
+
+    def _on_tray_service_event(self, action: str) -> None:
+        if self._is_quitting:
+            return
+        if action == "show":
+            self._restore_from_tray()
+        elif action == "hotkey_paste":
+            self.paste_from_global_hotkey()
+        elif action == "quit":
+            self._on_close()
+
+    def _center_modal(self, win: tk.Toplevel) -> None:
+        try:
+            win.update_idletasks()
+            rx = self.root.winfo_rootx()
+            ry = self.root.winfo_rooty()
+            rw = max(self.root.winfo_width(), 400)
+            rh = max(self.root.winfo_height(), 300)
+            ww = win.winfo_reqwidth()
+            wh = win.winfo_reqheight()
+            x = max(20, rx + (rw - ww) // 2)
+            y = max(20, ry + (rh - wh) // 2)
+            win.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    def open_tray_hotkey_dialog(self) -> None:
+        if self._settings_dialog is not None:
+            try:
+                if self._settings_dialog.winfo_exists():
+                    self._settings_dialog.lift()
+                    self._settings_dialog.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._settings_dialog = None
+
+        dlg = tk.Toplevel(self.root)
+        self._settings_dialog = dlg
+        dlg.title("Bandeja, Atalho Global e Fila")
+        dlg.configure(bg=UI_BG)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        if IS_WINDOWS and APP_ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(default=str(APP_ICON_ICO))
+            except tk.TclError:
+                pass
+
+        capturing = {"active": False}
+        key_bind_id: dict[str, str | None] = {"id": None}
+
+        body = tk.Frame(dlg, bg=UI_BG, padx=18, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        # Seção 1: Bandeja do sistema
+        tk.Label(
+            body,
+            text="Bandeja do sistema (Tray)",
+            bg=UI_BG,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 4))
+        tk.Checkbutton(
+            body,
+            text="Minimizar para a bandeja do sistema (Tray) ao minimizar a janela",
+            variable=self.minimize_to_tray_var,
+            bg=UI_BG,
+            fg=UI_TEXT,
+            selectcolor=UI_INPUT,
+            activebackground=UI_BG,
+            activeforeground=UI_TEXT,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+            command=lambda: self._sync_tray_and_hotkey(),
+        ).pack(anchor="w", pady=(0, 12))
+
+        # Seção 2: Atalho global
+        tk.Label(
+            body,
+            text="Atalho global (abrir interface e colar)",
+            bg=UI_BG,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        hk_enabled_check = tk.Checkbutton(
+            body,
+            text="Ativar atalho global para abrir e colar mídia",
+            variable=self.global_hotkey_enabled_var,
+            bg=UI_BG,
+            fg=UI_TEXT,
+            selectcolor=UI_INPUT,
+            activebackground=UI_BG,
+            activeforeground=UI_TEXT,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        hk_enabled_check.pack(anchor="w", pady=(0, 6))
+
+        hk_row = tk.Frame(body, bg=UI_BG)
+        hk_row.pack(fill=tk.X, pady=(0, 4))
+
+        hotkey_display = tk.Label(
+            hk_row,
+            text=self.global_hotkey_var.get(),
+            bg=UI_INPUT,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=6,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=UI_BORDER,
+            anchor="center",
+        )
+        hotkey_display.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        record_btn = tk.Button(
+            hk_row,
+            text="Gravar atalho",
+            bg=UI_PRIMARY,
+            fg=UI_TEXT,
+            activebackground=UI_PRIMARY_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        record_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        reset_btn = tk.Button(
+            hk_row,
+            text="Padrão",
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=10,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        reset_btn.pack(side=tk.LEFT)
+
+        hotkey_status_lbl = tk.Label(
+            body,
+            text="",
+            bg=UI_BG,
+            fg=UI_MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+            wraplength=410,
+            justify=tk.LEFT,
+        )
+        hotkey_status_lbl.pack(fill=tk.X, pady=(0, 12))
+
+        def refresh_hotkey_ui() -> None:
+            hk_enabled = self.global_hotkey_enabled_var.get()
+            hk_str = self.global_hotkey_var.get().strip() or DEFAULT_GLOBAL_HOTKEY
+            if capturing["active"]:
+                hotkey_display.configure(
+                    text="Pressione o novo atalho… (Esc cancela)",
+                    fg="#f0b232",
+                    highlightbackground="#f0b232",
+                )
+                record_btn.configure(text="Cancelar", state=tk.NORMAL)
+                reset_btn.configure(state=tk.DISABLED)
+                hotkey_status_lbl.configure(
+                    text="Ex.: Ctrl+Shift+V, Ctrl+Alt+C, Alt+V ou F9 (use ao menos um modificador).",
+                    fg=UI_MUTED,
+                )
+                return
+
+            hotkey_display.configure(
+                text=hk_str,
+                fg=UI_TEXT if hk_enabled else UI_MUTED,
+                highlightbackground=UI_BORDER,
+            )
+            record_btn.configure(text="Gravar atalho", state=tk.NORMAL if hk_enabled else tk.DISABLED)
+            reset_btn.configure(state=tk.NORMAL if hk_enabled else tk.DISABLED)
+
+            if not hk_enabled:
+                hotkey_status_lbl.configure(text="Atalho global desativado.", fg=UI_MUTED)
+            elif not IS_WINDOWS or self.tray_service is None:
+                hotkey_status_lbl.configure(
+                    text="Atalho global disponível apenas no Windows em execução normal.",
+                    fg=UI_MUTED,
+                )
+            elif self._hotkey_registered:
+                hotkey_status_lbl.configure(
+                    text=f"✓ Ativo globalmente ({hk_str}).",
+                    fg=UI_SUCCESS,
+                )
+            else:
+                hotkey_status_lbl.configure(
+                    text=self._hotkey_error or "Não foi possível registrar o atalho.",
+                    fg=UI_DANGER,
+                )
+
+        def stop_capture(apply_sync: bool = True) -> None:
+            if capturing["active"]:
+                capturing["active"] = False
+                if key_bind_id["id"] is not None:
+                    try:
+                        dlg.unbind("<KeyPress>", key_bind_id["id"])
+                    except tk.TclError:
+                        pass
+                    key_bind_id["id"] = None
+            if apply_sync:
+                self._sync_tray_and_hotkey(hotkey_paused=False)
+            refresh_hotkey_ui()
+
+        def on_capture_key(event):
+            if not capturing["active"]:
+                return None
+            keysym = str(getattr(event, "keysym", "") or "").lower()
+            if keysym == "escape":
+                stop_capture(apply_sync=True)
+                return "break"
+            combo = capture_hotkey_from_tk_event(event)
+            if combo is None:
+                hotkey_status_lbl.configure(
+                    text="Combinação inválida. Use Ctrl/Alt/Shift/Win + tecla (ou F1–F12).",
+                    fg="#f0b232",
+                )
+                return "break"
+            self.global_hotkey_var.set(combo)
+            self._save_config_now()
+            stop_capture(apply_sync=True)
+            return "break"
+
+        def toggle_capture() -> None:
+            if capturing["active"]:
+                stop_capture(apply_sync=True)
+                return
+            capturing["active"] = True
+            self._sync_tray_and_hotkey(hotkey_paused=True)
+            key_bind_id["id"] = dlg.bind("<KeyPress>", on_capture_key)
+            refresh_hotkey_ui()
+            dlg.focus_force()
+
+        def reset_hotkey() -> None:
+            self.global_hotkey_var.set(DEFAULT_GLOBAL_HOTKEY)
+            self._save_config_now()
+            self._sync_tray_and_hotkey(hotkey_paused=False)
+            refresh_hotkey_ui()
+
+        def on_toggle_hk() -> None:
+            if capturing["active"]:
+                stop_capture(apply_sync=False)
+            self._sync_tray_and_hotkey(hotkey_paused=False)
+            refresh_hotkey_ui()
+
+        hk_enabled_check.configure(command=on_toggle_hk)
+        record_btn.configure(command=toggle_capture)
+        reset_btn.configure(command=reset_hotkey)
+
+        # Seção 3: Limpeza ao copiar
+        tk.Label(
+            body,
+            text="Limpeza da fila ao copiar",
+            bg=UI_BG,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 4))
+        tk.Checkbutton(
+            body,
+            text="Limpar a fila automaticamente ao clicar em 'Copiar p/ Discord' (sem popup)",
+            variable=self.auto_clear_on_copy_var,
+            bg=UI_BG,
+            fg=UI_TEXT,
+            selectcolor=UI_INPUT,
+            activebackground=UI_BG,
+            activeforeground=UI_TEXT,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(anchor="w", pady=(0, 14))
+
+        def close_dlg() -> None:
+            if capturing["active"]:
+                stop_capture(apply_sync=True)
+            else:
+                self._sync_tray_and_hotkey(hotkey_paused=False)
+            self._save_config_now()
+            self._settings_dialog = None
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+            dlg.destroy()
+
+        btn_row = tk.Frame(body, bg=UI_BG)
+        btn_row.pack(fill=tk.X)
+        tk.Button(
+            btn_row,
+            text="Fechar",
+            command=close_dlg,
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=16,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        dlg.protocol("WM_DELETE_WINDOW", close_dlg)
+        refresh_hotkey_ui()
+        self._center_modal(dlg)
+        dlg.focus_force()
+
+    def _ask_clear_queue_before_paste(self, existing_count: int) -> str:
+        """Retorna 'clear', 'keep' ou 'cancel'."""
+        result = {"action": "cancel"}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Mídia já na fila")
+        dlg.configure(bg=UI_BG)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        if IS_WINDOWS and APP_ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(default=str(APP_ICON_ICO))
+            except tk.TclError:
+                pass
+
+        body = tk.Frame(dlg, bg=UI_BG, padx=20, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body,
+            text=(
+                f"Já existe(m) {existing_count} mídia(s) na fila atual.\n"
+                "Deseja limpar a lista antes de colar o novo conteúdo?"
+            ),
+            bg=UI_BG,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10),
+            justify=tk.LEFT,
+            wraplength=390,
+        ).pack(anchor="w", pady=(0, 14))
+
+        def finish(choice: str) -> None:
+            result["action"] = choice
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+            dlg.destroy()
+
+        btns = tk.Frame(body, bg=UI_BG)
+        btns.pack(fill=tk.X)
+        tk.Button(
+            btns,
+            text="Limpar e colar",
+            command=lambda: finish("clear"),
+            bg=UI_PRIMARY,
+            fg=UI_TEXT,
+            activebackground=UI_PRIMARY_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            btns,
+            text="Manter e adicionar",
+            command=lambda: finish("keep"),
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            btns,
+            text="Cancelar",
+            command=lambda: finish("cancel"),
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        dlg.bind("<Return>", lambda _e: finish("clear"))
+        dlg.bind("<Escape>", lambda _e: finish("cancel"))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish("cancel"))
+        self._center_modal(dlg)
+        dlg.focus_force()
+        self.root.wait_window(dlg)
+        return result["action"]
+
+    def _ask_clear_queue_after_copy(
+        self,
+        copied_count: int,
+        queue_count: int,
+    ) -> tuple[bool, bool]:
+        """Retorna (should_clear, remember_auto_clear)."""
+        result = {"clear": False, "remember": False}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Limpar fila após copiar?")
+        dlg.configure(bg=UI_BG)
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        if IS_WINDOWS and APP_ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(default=str(APP_ICON_ICO))
+            except tk.TclError:
+                pass
+
+        remember_var = tk.BooleanVar(value=False)
+
+        body = tk.Frame(dlg, bg=UI_BG, padx=20, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        tk.Label(
+            body,
+            text=(
+                f"{copied_count} arquivo(s) copiado(s) para a área de transferência!\n\n"
+                f"Deseja limpar a(s) {queue_count} mídia(s) atual(is) da fila?"
+            ),
+            bg=UI_BG,
+            fg=UI_TEXT,
+            font=("Segoe UI", 10),
+            justify=tk.LEFT,
+            wraplength=390,
+        ).pack(anchor="w", pady=(0, 10))
+
+        tk.Checkbutton(
+            body,
+            text="Limpar a lista automaticamente ao copiar (sem mostrar este aviso)",
+            variable=remember_var,
+            bg=UI_BG,
+            fg=UI_MUTED,
+            selectcolor=UI_INPUT,
+            activebackground=UI_BG,
+            activeforeground=UI_TEXT,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(anchor="w", pady=(0, 14))
+
+        def finish(should_clear: bool) -> None:
+            result["clear"] = should_clear
+            result["remember"] = bool(remember_var.get())
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+            dlg.destroy()
+
+        btns = tk.Frame(body, bg=UI_BG)
+        btns.pack(fill=tk.X)
+        tk.Button(
+            btns,
+            text="Sim, limpar lista",
+            command=lambda: finish(True),
+            bg=UI_PRIMARY,
+            fg=UI_TEXT,
+            activebackground=UI_PRIMARY_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            btns,
+            text="Não, manter",
+            command=lambda: finish(False),
+            bg=UI_BTN,
+            fg=UI_TEXT,
+            activebackground=UI_BTN_HOVER,
+            activeforeground=UI_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        dlg.bind("<Return>", lambda _e: finish(True))
+        dlg.bind("<Escape>", lambda _e: finish(False))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        self._center_modal(dlg)
+        dlg.focus_force()
+        self.root.wait_window(dlg)
+        return result["clear"], result["remember"]
+
+    def _read_clipboard_media(self) -> tuple[str, object]:
+        """Lê mídia suportada do clipboard: ('paths', list[str]) | ('image', PIL.Image) | ('none', None)."""
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception:
+            clip = None
+
+        if isinstance(clip, list) and clip:
+            media_paths = [
+                str(p) for p in clip if Path(str(p)).suffix.lower() in SUPPORTED_EXTENSIONS
+            ]
+            if media_paths:
+                return "paths", media_paths
+
+        if isinstance(clip, Image.Image):
+            return "image", clip
+
+        return "none", None
+
+    def _append_clipboard_image(self, clip: Image.Image) -> None:
+        self._clipboard_counter += 1
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stem = f"colado_{stamp}_{self._clipboard_counter}"
+        pil_img = clip.convert("RGBA") if _has_transparency(clip) else clip.convert("RGB")
+        thumb_photo, dims = build_queue_thumbnail(pil_img)
+        item = QueueItem(
+            display_name=f"[Clipboard] {stem}.png",
+            path=None,
+            image=pil_img,
+            base_stem=stem,
+            dimensions=dims or (clip.width, clip.height),
+            thumb_photo=thumb_photo,
+        )
+        self.queue.append(item)
+        self._refresh_queue_ui(select_last=True)
+        self._set_status(f"Imagem colada da área de transferência ({clip.width}×{clip.height}).")
+
+    def paste_from_global_hotkey(self) -> None:
+        self._restore_from_tray()
+        if self.is_generating:
+            self._set_status("Aguarde a geração atual terminar antes de colar nova mídia.", "#f0b232")
+            return
+        if self._hotkey_paste_dialog_open:
+            return
+
+        kind, payload = self._read_clipboard_media()
+        if kind == "none":
+            self._set_status(
+                "Interface aberta pelo atalho, mas a área de transferência não contém imagem ou vídeo suportado."
+            )
+            return
+
+        if self.queue:
+            self._hotkey_paste_dialog_open = True
+            try:
+                action = self._ask_clear_queue_before_paste(len(self.queue))
+            finally:
+                self._hotkey_paste_dialog_open = False
+            if action == "cancel":
+                self._set_status("Colagem cancelada.")
+                return
+            if action == "clear":
+                self.clear_queue(silent=True)
+
+        if kind == "paths":
+            self.add_paths(payload)  # type: ignore[arg-type]
+        elif kind == "image":
+            self._append_clipboard_image(payload)  # type: ignore[arg-type]
+
+    # -------------------------------------------------------------------------
     # Eventos & Gerenciamento da Fila
     # -------------------------------------------------------------------------
 
     def _on_close(self) -> None:
+        if self._is_quitting:
+            return
+        self._is_quitting = True
+        if self._settings_dialog is not None:
+            try:
+                if self._settings_dialog.winfo_exists():
+                    self._settings_dialog.destroy()
+            except tk.TclError:
+                pass
+            self._settings_dialog = None
+        if self.tray_service is not None:
+            self.tray_service.stop()
         self._hide_history_popup()
         self._save_config_now()
         self.drop_target.detach()
@@ -3609,34 +5130,12 @@ class CensorApp:
         focused = self.root.focus_get()
         is_text_input = isinstance(focused, (tk.Entry, tk.Text))
 
-        try:
-            clip = ImageGrab.grabclipboard()
-        except Exception:
-            clip = None
-
-        if isinstance(clip, list) and clip:
-            img_paths = [str(p) for p in clip if Path(str(p)).suffix.lower() in SUPPORTED_EXTENSIONS]
-            if img_paths:
-                self.add_paths(img_paths)
-                return "break"
-
-        if isinstance(clip, Image.Image):
-            self._clipboard_counter += 1
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            stem = f"colado_{stamp}_{self._clipboard_counter}"
-            pil_img = clip.convert("RGBA") if _has_transparency(clip) else clip.convert("RGB")
-            thumb_photo, dims = build_queue_thumbnail(pil_img)
-            item = QueueItem(
-                display_name=f"[Clipboard] {stem}.png",
-                path=None,
-                image=pil_img,
-                base_stem=stem,
-                dimensions=dims or (clip.width, clip.height),
-                thumb_photo=thumb_photo,
-            )
-            self.queue.append(item)
-            self._refresh_queue_ui(select_last=True)
-            self._set_status(f"Imagem colada da área de transferência ({clip.width}×{clip.height}).")
+        kind, payload = self._read_clipboard_media()
+        if kind == "paths":
+            self.add_paths(payload)  # type: ignore[arg-type]
+            return "break"
+        if kind == "image":
+            self._append_clipboard_image(payload)  # type: ignore[arg-type]
             return "break"
 
         if is_text_input:
@@ -3755,7 +5254,7 @@ class CensorApp:
             return
         self.remove_index(self.selected_index)
 
-    def clear_queue(self) -> None:
+    def clear_queue(self, silent: bool = False) -> None:
         if not self.queue:
             return
         self.queue.clear()
@@ -3763,7 +5262,8 @@ class CensorApp:
         self._cached_preview_key = None
         self._cached_content_img = None
         self._refresh_queue_ui(select_last=False)
-        self._set_status("Fila limpa.")
+        if not silent:
+            self._set_status("Fila limpa.")
 
     def _select_queue_index(self, idx: int) -> None:
         if not (0 <= idx < len(self.queue)):
@@ -4262,10 +5762,35 @@ class CensorApp:
         try:
             copy_files_to_clipboard(valid)
             count = len(valid)
+            if not self.queue:
+                self._set_status(
+                    f"{count} arquivo(s) copiado(s)! Agora é só colar (Ctrl+V) no Discord.",
+                    UI_SUCCESS,
+                )
+                return
+
+            if self.auto_clear_on_copy_var.get():
+                self.clear_queue(silent=True)
+                self._set_status(
+                    f"{count} arquivo(s) copiado(s) e fila limpa! Agora é só colar (Ctrl+V) no Discord.",
+                    UI_SUCCESS,
+                )
+                return
+
             self._set_status(
                 f"{count} arquivo(s) copiado(s)! Agora é só colar (Ctrl+V) no Discord.",
                 UI_SUCCESS,
             )
+            should_clear, remember = self._ask_clear_queue_after_copy(count, len(self.queue))
+            if should_clear:
+                if remember:
+                    self.auto_clear_on_copy_var.set(True)
+                    self._save_config_now()
+                self.clear_queue(silent=True)
+                self._set_status(
+                    f"{count} arquivo(s) copiado(s) e fila limpa! Agora é só colar (Ctrl+V) no Discord.",
+                    UI_SUCCESS,
+                )
         except Exception as exc:
             self._set_status(f"Erro ao copiar: {exc}", UI_DANGER)
 
