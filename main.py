@@ -1584,11 +1584,12 @@ def create_censored_video_from_video(
     comment_font_size: int | None = None,
     ffmpeg_path: str | None = None,
     progress_cb: Callable[[str], None] | None = None,
-    bottom_bar: bool = DEFAULT_BOTTOM_BAR,
+    bottom_bar: bool = False,
     bottom_bar_color: str = DEFAULT_BOTTOM_BAR_COLOR,
     bottom_bar_text: str = DEFAULT_BOTTOM_BAR_TEXT,
 ) -> Path:
-    """Adiciona a capa de aviso (+ indicador VÍDEO) no início de um vídeo preservando áudio."""
+    """Adiciona a capa de aviso (+ indicador VÍDEO) no início de um vídeo preservando áudio, sem barra inferior."""
+    _ = (bottom_bar, bottom_bar_color, bottom_bar_text)
     ffmpeg_exe = ffmpeg_path or ensure_ffmpeg(progress_cb=progress_cb)
     src_path = Path(video_path)
     out_path = Path(output_path)
@@ -1599,15 +1600,11 @@ def create_censored_video_from_video(
     target_fps = max(15, min(60, int(round(vinfo.fps))))
 
     sample_frame = extract_video_frame(src_path, duration=vinfo.duration, ffmpeg_path=ffmpeg_exe)
-    sample_padded, bar_h = prepare_content_frame_with_bar(
+    sample_padded, _ = prepare_content_frame_with_bar(
         sample_frame,
-        bottom_bar=bottom_bar,
-        bottom_bar_color=bottom_bar_color,
-        bottom_bar_text=bottom_bar_text,
+        bottom_bar=False,
     )
     total_w, total_h = sample_padded.size
-    content_h = total_h - bar_h
-    bar_hex, _ = parse_hex_color(bottom_bar_color)
 
     cover_img = render_cover_frame(
         sample_padded,
@@ -1616,9 +1613,7 @@ def create_censored_video_from_video(
         blur_bg=blur_bg,
         mode=mode,
         comment_font_size=comment_font_size,
-        bottom_bar_h=bar_h,
-        bottom_bar_color=bottom_bar_color,
-        bottom_bar_text=bottom_bar_text,
+        bottom_bar_h=0,
         is_video=True,
         video_duration=vinfo.duration,
     )
@@ -1647,17 +1642,6 @@ def create_censored_video_from_video(
             str(src_path),
         ]
 
-        next_idx = 2
-        bar_idx: int | None = None
-        if bar_h > 0:
-            bar_path = tmp_dir / "bar.png"
-            bar_img = Image.new("RGB", (total_w, bar_h), (0, 0, 0))
-            draw_bottom_bar_strip(bar_img, bar_h, color_hex=bottom_bar_color, text=bottom_bar_text)
-            bar_img.save(bar_path, format="PNG")
-            cmd.extend(["-i", str(bar_path)])
-            bar_idx = next_idx
-            next_idx += 1
-
         sil_idx: int | None = None
         if vinfo.has_audio:
             cmd.extend(
@@ -1670,22 +1654,14 @@ def create_censored_video_from_video(
                     "anullsrc=channel_layout=stereo:sample_rate=48000",
                 ]
             )
-            sil_idx = next_idx
-            next_idx += 1
+            sil_idx = 2
 
-        filters: list[str] = [f"[0:v]fps={target_fps},setsar=1,format=yuv420p[v0]"]
-        base_scale = (
-            f"[1:v]scale={total_w}:{content_h}:force_original_aspect_ratio=decrease,"
-            f"pad={total_w}:{content_h}:(ow-iw)/2:(oh-ih)/2:color={COVER_BG_HEX}"
-        )
-        if bar_idx is not None:
-            filters.append(f"{base_scale},pad={total_w}:{total_h}:0:0:color={bar_hex}[vid_pad]")
-            filters.append(
-                f"[vid_pad][{bar_idx}:v]overlay=0:{content_h}:format=auto,"
-                f"fps={target_fps},setsar=1,format=yuv420p[v1]"
-            )
-        else:
-            filters.append(f"{base_scale},fps={target_fps},setsar=1,format=yuv420p[v1]")
+        filters: list[str] = [
+            f"[0:v]fps={target_fps},setsar=1,format=yuv420p[v0]",
+            f"[1:v]scale={total_w}:{total_h}:force_original_aspect_ratio=decrease,"
+            f"pad={total_w}:{total_h}:(ow-iw)/2:(oh-ih)/2:color={COVER_BG_HEX},"
+            f"fps={target_fps},setsar=1,format=yuv420p[v1]",
+        ]
 
         if sil_idx is not None:
             filters.append(f"[{sil_idx}:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]")
@@ -1766,7 +1742,7 @@ def create_censored_video(
             comment_font_size=comment_font_size,
             ffmpeg_path=ffmpeg_path,
             progress_cb=progress_cb,
-            bottom_bar=bottom_bar,
+            bottom_bar=False,
             bottom_bar_color=bottom_bar_color,
             bottom_bar_text=bottom_bar_text,
         )
@@ -2040,6 +2016,7 @@ if IS_WINDOWS:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 
     _WM_DESTROY = 0x0002
     _WM_CLOSE = 0x0010
@@ -2301,6 +2278,32 @@ if IS_WINDOWS:
 
     _shell32.DragFinish.argtypes = [wintypes.HANDLE]
     _shell32.DragFinish.restype = None
+
+    _ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+    _ole32.CoInitialize.restype = ctypes.c_long
+
+    _ole32.CoUninitialize.argtypes = []
+    _ole32.CoUninitialize.restype = None
+
+    _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    _ole32.CoTaskMemFree.restype = None
+
+    _shell32.SHParseDisplayName.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    _shell32.SHParseDisplayName.restype = ctypes.c_long
+
+    _shell32.SHOpenFolderAndSelectItems.argtypes = [
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
 
     _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -2919,6 +2922,47 @@ def copy_files_to_clipboard(paths: list[Path]) -> None:
         # Após sucesso em SetClipboardData, o Windows assume a posse de hglobal.
     finally:
         _user32.CloseClipboard()
+
+
+def reveal_file_in_explorer(target: Path) -> None:
+    """Abre a pasta do arquivo no Explorer com o item selecionado (suporta espaços e Unicode)."""
+    resolved = target.resolve()
+    norm_path = os.path.normpath(str(resolved))
+    if not IS_WINDOWS:
+        os.startfile(str(resolved.parent))  # type: ignore[attr-defined]
+        return
+
+    co_inited = False
+    pidl = ctypes.c_void_p()
+    try:
+        hr_co = _ole32.CoInitialize(None)
+        co_inited = hr_co in (0, 1)
+        hr_parse = _shell32.SHParseDisplayName(
+            norm_path,
+            None,
+            ctypes.byref(pidl),
+            0,
+            None,
+        )
+        if hr_parse >= 0 and pidl.value:
+            hr_open = _shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            if hr_open >= 0:
+                return
+    except (OSError, AttributeError, ValueError):
+        pass
+    finally:
+        if pidl.value:
+            _ole32.CoTaskMemFree(pidl)
+        if co_inited:
+            _ole32.CoUninitialize()
+
+    try:
+        subprocess.Popen(["explorer", "/select,", norm_path])
+        return
+    except OSError:
+        pass
+
+    os.startfile(str(resolved.parent))
 
 
 # =============================================================================
@@ -5452,12 +5496,14 @@ class CensorApp:
         use_bar = bool(self.bottom_bar_var.get())
         bar_color, _ = parse_hex_color(self.bottom_bar_color_var.get())
         bar_text = self.bottom_bar_text_var.get()
-        if self.selected_index is not None and 0 <= self.selected_index < len(self.queue):
-            item = self.queue[self.selected_index]
+        selected = self._get_selected_item()
+        if selected is not None:
+            item = selected
+            item_use_bar = False if item.is_video else use_bar
             key = (
-                ("path", str(item.path), use_bar, bar_color, bar_text)
+                ("path", str(item.path), item_use_bar, bar_color, bar_text)
                 if item.path
-                else ("mem", id(item), use_bar, bar_color, bar_text)
+                else ("mem", id(item), item_use_bar, bar_color, bar_text)
             )
             if self._cached_preview_key == key and self._cached_content_img is not None:
                 return self._cached_content_img, False, self._cached_bar_h
@@ -5470,7 +5516,7 @@ class CensorApp:
                 if source is not None:
                     content, bar_h = prepare_content_frame_with_bar(
                         source,
-                        bottom_bar=use_bar,
+                        bottom_bar=item_use_bar,
                         bottom_bar_color=bar_color,
                         bottom_bar_text=bar_text,
                     )
@@ -5481,7 +5527,8 @@ class CensorApp:
             except Exception:
                 pass
 
-        key = ("placeholder", 1280, 720, use_bar, bar_color, bar_text)
+        placeholder_use_bar = False if (selected is not None and selected.is_video) else use_bar
+        key = ("placeholder", 1280, 720, placeholder_use_bar, bar_color, bar_text)
         if self._cached_preview_key == key and self._cached_content_img is not None:
             return self._cached_content_img, True, self._cached_bar_h
 
@@ -5492,7 +5539,7 @@ class CensorApp:
         pdraw.ellipse((720, 210, 1140, 630), fill=(52, 74, 118))
         placeholder, bar_h = prepare_content_frame_with_bar(
             placeholder_raw,
-            bottom_bar=use_bar,
+            bottom_bar=placeholder_use_bar,
             bottom_bar_color=bar_color,
             bottom_bar_text=bar_text,
         )
@@ -5797,15 +5844,9 @@ class CensorApp:
     def open_last_folder(self) -> None:
         valid = [p for p in self.last_outputs if p.exists()]
         if not valid:
+            self._set_status("Nenhum arquivo gerado encontrado para abrir a pasta.", UI_DANGER)
             return
-        target = valid[-1].resolve()
-        if IS_WINDOWS:
-            try:
-                subprocess.Popen(["explorer", f"/select,{str(target)}"])
-            except OSError:
-                os.startfile(str(target.parent))
-        else:
-            os.startfile(str(target.parent))  # type: ignore[attr-defined]
+        reveal_file_in_explorer(valid[-1])
 
 
 def _set_windows_app_id() -> None:
